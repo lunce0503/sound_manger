@@ -52,6 +52,23 @@ public class InteractionTest {
         PopupMenu popup=org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu();
         assertNotNull(popup); assertTrue(popup.getMenu().performIdentifierAction(item,0)); popup.dismiss();
     }
+    @Test public void peakHistoryAndDeviceCountAreOptionalForOldServers() throws Exception {
+        MainActivity activity=activity();
+        MixMonitor monitor=ReflectionHelpers.getField(activity,"monitor");
+        withDevice(activity);
+        assertEquals(View.GONE,monitor.getVisibility());
+        JSONObject state=new JSONObject().put("settings",new JSONObject()).put("sources",new org.json.JSONArray())
+            .put("diagnostics",new JSONObject().put("outputCount",2).put("readyOutputCount",1))
+            .put("peakHistory",new org.json.JSONArray().put(0.5).put(0));
+        activity.showState(state);
+        assertEquals(View.VISIBLE,monitor.getVisibility());
+        TextView caption=ReflectionHelpers.getField(monitor,"caption");
+        assertTrue(caption.getText().toString().contains("-6.0 dBFS"));
+        assertTrue(caption.getText().toString().contains("1/2"));
+        withDevice(activity);
+        assertEquals(View.GONE,monitor.getVisibility());
+    }
+
     @Test public void homeHidesCredentialsEqSlidersAndDirectionSurface() throws Exception {
         MainActivity activity=activity(); withDevice(activity);
         List<View> views=all(activity.getWindow().getDecorView());

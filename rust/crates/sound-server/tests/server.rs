@@ -31,7 +31,10 @@ async fn idle_audio_is_counted_and_closed_with_a_retryable_status() {
         matches!(message, Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Away)
     );
     fixture.wait_count(0).await;
-    assert_eq!(fixture.state().await.diagnostics.input_timeouts, 1);
+    let state = fixture.state().await;
+    assert_eq!(state.diagnostics.input_timeouts, 1);
+    assert_eq!(state.peak_history.len(), 50);
+    assert!(state.peak_history.iter().all(|&v| v == 0.0));
 }
 struct Fixture {
     server: RunningServer,
@@ -42,7 +45,7 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(path: Option<PathBuf>) -> Self {
-        let worker = Engine::start(None).unwrap();
+        let worker = Engine::start(vec![]).unwrap();
         let key = Uuid::new_v4().simple().to_string();
         let server = RunningServer::bind(
             worker.engine(),
@@ -335,6 +338,7 @@ async fn streams_pcm_keepalive_and_receives_independent_sources() {
         if state.output_rms > 0.0 {
             heard = true;
             assert!(state.output_peak <= 1.0);
+            assert!(state.peak_history.iter().any(|&v| v >= state.output_peak));
             break;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;

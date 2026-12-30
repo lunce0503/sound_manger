@@ -22,6 +22,7 @@ public final class MainActivity extends Activity {
     private TextView status,connectionHint,captureStatus,deviceCount,eqSummary;
     private Button captureButton;
     private Slider volume;
+    private MixMonitor monitor;
     private JSONObject mix=new JSONObject();
     private ConnectionStore connectionStore;
     private volatile Api api;
@@ -51,6 +52,7 @@ public final class MainActivity extends Activity {
         Ui.button(connection,"연결 관리",this::showConnection);
         LinearLayout master=Ui.card(root); Ui.title(master,"전체 음량",20);
         volume=new Slider(master,"전체 음량",100,70,0,"%",value->updateVolume(value));
+        monitor=new MixMonitor(master);
         LinearLayout equalizer=Ui.card(root); Ui.title(equalizer,"이퀄라이저",18);
         eqSummary=Ui.text(equalizer,"기본",14,Ui.SUB); Ui.button(equalizer,"이퀄라이저 설정  ›",this::showEqualizer);
         deviceCount=Ui.title(root,"연결된 기기",20);
@@ -98,6 +100,7 @@ public final class MainActivity extends Activity {
 
     private void connect(PairingLink pair,boolean save) {
         Api candidate=new Api(pair.address,pair.key); api=candidate; needsSave=save; authRejected=false;
+        monitor.clear();
         connected=false; int generation=++session; revision++;
         status.setText("서버에 연결 중…"); connectionHint.setText(save?"연결 정보를 확인하고 있습니다.":"저장된 인증으로 연결하고 있습니다.");
         io.execute(()->{
@@ -112,6 +115,7 @@ public final class MainActivity extends Activity {
 
     private void connectionFailed(Exception error) {
         if (isDestroyed()) return;
+        monitor.clear();
         connected=false;
         authRejected=error instanceof Api.Failure && ((Api.Failure)error).status==401;
         status.setText(authRejected?"연결 인증을 확인해주세요":"서버 연결 대기 중");
@@ -160,6 +164,7 @@ public final class MainActivity extends Activity {
     }
 
     private void forgetConnection() {
+        monitor.clear();
         session++; revision++; api=null; connected=false; needsSave=false; authRejected=false;
         stopService(new Intent(this,CaptureService.class)); cards.clear(); sources.removeAllViews(); showEmpty();
         status.setText("서버에 연결해주세요"); connectionHint.setText("연결 관리에서 새로운 서버를 연결할 수 있습니다."); deviceCount.setText("연결된 기기");
@@ -175,6 +180,7 @@ public final class MainActivity extends Activity {
         try {
             connected=true; authRejected=false; status.setText("서버에 연결됨"); connectionHint.setText("인증을 다시 하지 않아도 자동으로 연결됩니다.");
             mix=state.getJSONObject("settings"); volume.set((int)Math.round(mix.optDouble("masterVolume",0.7)*100));
+            monitor.show(state);
             eqSummary.setText(eqName(mix));
             JSONArray list=state.getJSONArray("sources"); Set<String> ids=new LinkedHashSet<>();
             for (int i=0;i<list.length();i++) ids.add(list.getJSONObject(i).getString("id"));

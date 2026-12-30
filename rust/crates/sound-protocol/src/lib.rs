@@ -96,6 +96,8 @@ pub struct RenderDiagnostics {
     pub late_render_calls: u64,
     pub output_underruns: u64,
     pub output_ready: Option<bool>,
+    pub output_count: usize,
+    pub ready_output_count: usize,
     pub input_timeouts: u64,
     pub input_transport_errors: u64,
 }
@@ -122,5 +124,8 @@ pub struct MixerState {
     pub output_rms: f64,
     #[serde(default)]
     pub output_peak: f32,
+    /// Oldest first, 100 ms per peak, up to five seconds.
+    #[serde(default)]
+    pub peak_history: Vec<f32>,
     pub processing: ProcessingSettings,
 }

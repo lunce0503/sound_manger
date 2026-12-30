@@ -1,5 +1,6 @@
 <Window x:Class="SoundManager.Windows.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:local="clr-namespace:SoundManager.Windows"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Sound Manager" Icon="Assets/SoundManager.ico" Width="900" Height="850" MinWidth="720" MinHeight="600"
         Background="#101827" Foreground="#EDF3FF" FontFamily="Malgun Gothic">
@@ -20,12 +21,36 @@
         </Border>
         <Separator Margin="0,14"/>
         <TextBlock Text="01   통합 서버 / 무선 음향 출력" FontSize="18" FontWeight="Bold"/>
-        <TextBlock Text="Bluetooth 기기를 Windows에 먼저 연결한 후 출력 장치를 선택하세요."/>
-        <ComboBox x:Name="OutputDevices" DisplayMemberPath="Name" SelectionChanged="OutputDeviceChanged"/>
+        <TextBlock Text="같이 재생할 출력 장치를 모두 선택하세요. 장치를 변경하려면 서버를 중지하세요." Foreground="#A9BCD6" TextWrapping="Wrap"/>
+        <Border Background="#1E3047" CornerRadius="8" Padding="14,6" Margin="0,6,0,8">
+            <ScrollViewer MaxHeight="155" VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="OutputDevices"/>
+            </ScrollViewer>
+        </Border>
         <WrapPanel>
-            <Button Content="장치 새로고침" Click="RefreshDevices"/>
+            <Button x:Name="RefreshOutputs" Content="장치 새로고침" Click="RefreshDevices"/>
             <Button x:Name="ServerButton" Content="서버 시작" Click="ToggleServer"/>
         </WrapPanel>
+        <Border x:Name="MonitorPanel" Padding="16,10" CornerRadius="8" Background="#18283C" Visibility="Collapsed" Margin="0,2,0,8">
+            <StackPanel>
+                <DockPanel>
+                    <TextBlock x:Name="MonitorReading" DockPanel.Dock="Right" Foreground="#D3E1F2" FontFamily="Consolas"/>
+                    <TextBlock Text="최종 믹스  ·  최근 5초" FontWeight="Bold"/>
+                </DockPanel>
+                <Grid Margin="0,6,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="38"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                    <TextBlock Text="0" Margin="0" VerticalAlignment="Top" Foreground="#A9BCD6"/>
+                    <TextBlock Text="−30" Margin="0" VerticalAlignment="Center" Foreground="#A9BCD6"/>
+                    <TextBlock Text="−60" Margin="0" VerticalAlignment="Bottom" Foreground="#A9BCD6"/>
+                    <local:LevelGraph Grid.Column="1" x:Name="SignalGraph" Height="92" AutomationProperties.Name="최종 믹스 피크와 RMS 신호 그래프"/>
+                </Grid>
+                <DockPanel Margin="0,4,0,0">
+                    <TextBlock Text="● 피크" Foreground="#6EE7D0" Margin="0,5,16,5"/>
+                    <TextBlock Text="● 평균(RMS)" Foreground="#78AFFF" Margin="0,5,16,5"/>
+                    <TextBlock x:Name="MonitorState" HorizontalAlignment="Right" Foreground="#D4E4F7"/>
+                </DockPanel>
+            </StackPanel>
+        </Border>
         <TextBlock x:Name="ServerAddress" Text="포트 17842 · 같은 Wi-Fi/LAN에서 연결" TextWrapping="Wrap"/>
         <TextBlock x:Name="OutputRecovery" Text="출력 장치 연결 대기 중 · 서버 연결은 유지됩니다." Visibility="Collapsed" TextWrapping="Wrap" Foreground="#A9BCD6"/>
         <Expander Header="새 기기 연결 · QR 인증" Foreground="#EDF3FF" Margin="0,10" Expanded="PairingSettingsOpened">

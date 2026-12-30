@@ -55,10 +55,17 @@ public sealed class StartupTests
         try
         {
             var store = new OutputDeviceStore(path);
-            Assert.Null(store.Load());
+            Assert.Empty(store.Load());
             var device = new SavedOutputDevice("{0.0.0.00000000}.test-endpoint", "내 Bluetooth 이어폰");
-            store.Save(device);
-            Assert.Equal(device, new OutputDeviceStore(path).Load());
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(path, JsonSerializer.Serialize(device));
+            Assert.Equal(device, Assert.Single(store.Load()));
+            SavedOutputDevice[] selected = [device, new("usb", "USB 스피커")];
+            store.Save(selected);
+            Assert.Equal(selected, new OutputDeviceStore(path).Load());
+            Assert.Equal(device, JsonSerializer.Deserialize<SavedOutputDevice>(File.ReadAllText(path)));
+            Assert.Throws<JsonException>(() => store.Save([device, device]));
+            Assert.Equal(selected, store.Load());
             Assert.False(File.Exists(path + ".tmp"));
             File.WriteAllText(path, "broken settings");
             Assert.Throws<JsonException>(() => store.Load());

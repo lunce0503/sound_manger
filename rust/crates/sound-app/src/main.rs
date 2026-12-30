@@ -3,16 +3,13 @@ use serde_json::json;
 use sound_core::MixSettings;
 use sound_server::{
     RunningServer,
-    engine::{AudioQueue, BLOCK_FRAMES, Engine},
+    engine::{Engine, OutputFeed},
 };
 use std::{
     io::{self, Write},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -26,6 +23,8 @@ struct StartConfig {
     #[serde(default = "default_port")]
     port: u16,
     output_device_id: Option<String>,
+    #[serde(default)]
+    output_device_ids: Vec<String>,
     settings_path: Option<PathBuf>,
     #[serde(default)]
     mix: MixSettings,
@@ -68,47 +67,36 @@ async fn run() -> Result<(), String> {
     if config.mix.validate().is_err() {
         return Err("Invalid initial mix settings".into());
     }
-    let queue = Arc::new(AudioQueue::new(6));
-    let output_active = Arc::new(AtomicBool::new(false));
-    let worker = Engine::start((!config.headless).then(|| (queue.clone(), output_active.clone())))
-        .map_err(|e| e.to_string())?;
+    let mut ids = config.output_device_ids;
+    if config.headless {
+        ids.clear();
+    } else {
+        if ids.is_empty() {
+            ids.extend(config.output_device_id);
+        }
+        if ids.is_empty()
+            || ids.iter().enumerate().any(|(i, id)| {
+                id.trim().is_empty() || ids[..i].iter().any(|old| old.eq_ignore_ascii_case(id))
+            })
+        {
+            return Err("Select distinct output devices".into());
+        }
+    }
+    let feeds = (0..ids.len())
+        .map(|_| OutputFeed::default())
+        .collect::<Vec<_>>();
+    let worker = Engine::start(feeds.clone()).map_err(|e| e.to_string())?;
     let engine = worker.engine();
     engine.set_mix(config.mix).await?;
-    let underruns = engine.output_underruns_counter();
-    let missed = underruns.clone();
-    let output = if config.headless {
-        None
-    } else {
-        let id = config
-            .output_device_id
-            .ok_or_else(|| "Select an output device".to_owned())?;
-        Some(sound_output::Output::start(id, output_active, move || {
-            let queue = queue.clone();
-            let missed = missed.clone();
-            let mut current = [0.0; BLOCK_FRAMES * 2];
-            let mut offset = current.len();
-            move |samples| {
-                let mut written = 0;
-                while written < samples.len() {
-                    if offset == current.len() {
-                        if let Some(block) = queue.pop() {
-                            current = block;
-                            offset = 0;
-                        } else {
-                            samples[written..].fill(0.0);
-                            missed.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                    let count = (current.len() - offset).min(samples.len() - written);
-                    samples[written..written + count]
-                        .copy_from_slice(&current[offset..offset + count]);
-                    offset += count;
-                    written += count;
-                }
-            }
-        })?)
-    };
+    let mut outputs = Vec::with_capacity(ids.len());
+    for (id, feed) in ids.into_iter().zip(feeds.iter().cloned()) {
+        let missed = engine.output_underruns_counter();
+        outputs.push(sound_output::Output::start(
+            id,
+            feed.active.clone(),
+            move || feed.reader(missed.clone()),
+        )?);
+    }
     let mut server = RunningServer::bind(
         engine.clone(),
         config.key,
@@ -134,6 +122,18 @@ async fn run() -> Result<(), String> {
                     "stop"=>{respond(json!({"event":"reply","requestId":request,"ok":true})).map_err(|e|e.to_string())?;break;},
                     "beginUpdate"=>json!({"event":"reply","requestId":request,"ok":server.hub.begin_update(message.get("requireIdle").and_then(|v|v.as_bool()).unwrap_or(true)).await}),
                     "cancelUpdate"=>{server.hub.cancel_update().await;json!({"event":"reply","requestId":request,"ok":true})},
+                    "monitor"=> {
+                        let levels = engine.take_levels();
+                        let devices = feeds.iter().map(|feed| json!({
+                            "ready":feed.active.load(Ordering::Acquire),
+                            "callbacks":feed.callbacks.load(Ordering::Relaxed),
+                            "underruns":feed.underruns.load(Ordering::Relaxed),
+                            "skipped":feed.skipped.load(Ordering::Relaxed)
+                        })).collect::<Vec<_>>();
+                        json!({"event":"reply","requestId":request,"ok":true,
+                            "levels":levels.iter().map(|v|json!({"peak":v.peak,"rms":v.rms})).collect::<Vec<_>>(),
+                            "devices":devices})
+                    },
                     "state"=> {
                         match engine.snapshot().await {
                             Ok(state)=>json!({"event":"reply","requestId":request,"ok":true,"state":state}),
@@ -146,20 +146,22 @@ async fn run() -> Result<(), String> {
                 line.clear();
             }
             _=monitor.tick()=>{
-                while let Some(event)=output.as_ref().and_then(sound_output::Output::next_event) {
-                    let message = match event {
-                        sound_output::OutputEvent::Ready => json!({"event":"output-ready"}),
-                        sound_output::OutputEvent::Retry { attempt, error } =>
-                            json!({"event":"output-retry","attempt":attempt,"stage":error.stage,"code":error.code}),
-                    };
-                    respond(message).map_err(|e|e.to_string())?;
+                for output in &outputs {
+                    while let Some(event)=output.next_event() {
+                        let message = match event {
+                            sound_output::OutputEvent::Ready => json!({"event":"output-ready"}),
+                            sound_output::OutputEvent::Retry { attempt, error } =>
+                                json!({"event":"output-retry","attempt":attempt,"stage":error.stage,"code":error.code}),
+                        };
+                        respond(message).map_err(|e|e.to_string())?;
+                    }
                 }
             },
             _=tokio::signal::ctrl_c()=>break,
         }
     }
     server.stop().await;
-    drop(output);
+    drop(outputs);
     drop(worker);
     Ok(())
 }

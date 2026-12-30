@@ -15,7 +15,72 @@ use uuid::Uuid;
 
 pub const BLOCK_FRAMES: usize = 480;
 pub type AudioBlock = [f32; BLOCK_FRAMES * 2];
-pub type AudioQueue = ArrayQueue<AudioBlock>;
+/// Each WASAPI thread has its own bounded FIFO. A slow or disconnected
+/// endpoint must never take samples away from another endpoint.
+#[derive(Clone)]
+pub struct OutputFeed {
+    queue: Arc<ArrayQueue<AudioBlock>>,
+    pub active: Arc<AtomicBool>,
+    pub callbacks: Arc<AtomicU64>,
+    pub underruns: Arc<AtomicU64>,
+    pub skipped: Arc<AtomicU64>,
+}
+impl Default for OutputFeed {
+    fn default() -> Self {
+        Self {
+            queue: Arc::new(ArrayQueue::new(6)),
+            active: Arc::default(),
+            callbacks: Arc::default(),
+            underruns: Arc::default(),
+            skipped: Arc::default(),
+        }
+    }
+}
+impl OutputFeed {
+    fn ready(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+    pub fn reader(&self, total_underruns: Arc<AtomicU64>) -> impl FnMut(&mut [f32]) + use<> {
+        let feed = self.clone();
+        // Called before each open, while the supervisor still marks this endpoint inactive.
+        while feed.queue.pop().is_some() {}
+        let mut current = [0.0; BLOCK_FRAMES * 2];
+        let mut offset = current.len();
+        move |mut samples| {
+            while !samples.is_empty() {
+                if offset == current.len() {
+                    let Some(block) = feed.queue.pop() else {
+                        samples.fill(0.0);
+                        feed.underruns.fetch_add(1, Ordering::Relaxed);
+                        total_underruns.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    };
+                    current = block;
+                    offset = 0;
+                }
+                let count = (current.len() - offset).min(samples.len());
+                samples[..count].copy_from_slice(&current[offset..offset + count]);
+                offset += count;
+                samples = &mut samples[count..];
+            }
+            feed.callbacks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn distribute(outputs: &[OutputFeed], block: AudioBlock) {
+    for feed in outputs.iter().filter(|feed| feed.ready()) {
+        if feed.queue.force_push(block).is_some() {
+            feed.skipped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Level {
+    pub peak: f32,
+    pub rms: f32,
+}
 
 pub struct Packet {
     bytes: Vec<u8>,
@@ -81,6 +146,7 @@ enum Command {
 #[derive(Clone)]
 pub struct Engine {
     commands: SyncSender<Command>,
+    levels: Arc<ArrayQueue<Level>>,
     stop: Arc<AtomicBool>,
     output_underruns: Arc<AtomicU64>,
     input_timeouts: Arc<AtomicU64>,
@@ -104,12 +170,12 @@ impl EngineWorker {
     }
 }
 impl Engine {
-    pub fn start(
-        output: Option<(Arc<AudioQueue>, Arc<AtomicBool>)>,
-    ) -> std::io::Result<EngineWorker> {
+    pub fn start(outputs: Vec<OutputFeed>) -> std::io::Result<EngineWorker> {
         let (commands, receiver) = mpsc::sync_channel(64);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let levels = Arc::new(ArrayQueue::new(500));
+        let meter = levels.clone();
         let thread = thread::Builder::new()
             .name("sound-manager-dsp".into())
             .spawn(move || {
@@ -122,6 +188,7 @@ impl Engine {
                 let mut block = [0.0; BLOCK_FRAMES * 2];
                 let mut rms = 0.0;
                 let mut peak = 0.0;
+                let mut history = std::collections::VecDeque::<f32>::with_capacity(50);
                 let mut next = Instant::now();
                 while !stopped.load(Ordering::Acquire) {
                     // Control allocation, snapshots and packet destruction happen outside Mixer::render.
@@ -221,9 +288,11 @@ impl Engine {
                                 let mut diagnostics = timing.clone();
                                 diagnostics.last_render_ago_ms =
                                     last_render.map(|last| last.elapsed().as_secs_f64() * 1000.0);
-                                diagnostics.output_ready = output
-                                    .as_ref()
-                                    .map(|(_, active)| active.load(Ordering::Acquire));
+                                diagnostics.output_count = outputs.len();
+                                diagnostics.ready_output_count =
+                                    outputs.iter().filter(|feed| feed.ready()).count();
+                                diagnostics.output_ready = (!outputs.is_empty())
+                                    .then_some(diagnostics.ready_output_count > 0);
                                 let _ = reply.send(Ok(MixerState {
                                     settings: mixer.settings(),
                                     sources,
@@ -231,6 +300,7 @@ impl Engine {
                                     diagnostics,
                                     output_rms: rms,
                                     output_peak: peak,
+                                    peak_history: history.iter().copied().collect(),
                                     processing: mixer.processing(),
                                 }));
                             }
@@ -264,18 +334,19 @@ impl Engine {
                         }
                     }
                     let now = Instant::now();
-                    let active_queue = output.as_ref().and_then(|(queue, active)| {
-                        active.load(Ordering::Acquire).then_some(queue)
-                    });
-                    if active_queue.is_some() != was_output_active {
-                        if let Some((queue, _)) = &output {
-                            while queue.pop().is_some() {}
-                        }
-                        was_output_active = active_queue.is_some();
+                    // Follow the fastest active consumer. A stalled device cannot
+                    // block the mix, and its own queue drops the oldest block on overflow.
+                    let depth = outputs
+                        .iter()
+                        .filter(|feed| feed.ready())
+                        .map(|feed| feed.queue.len())
+                        .min();
+                    if depth.is_some() != was_output_active {
+                        was_output_active = depth.is_some();
                         next = now;
                         last_render = None;
                     }
-                    let due = active_queue.map_or(now >= next, |queue| queue.len() < 2);
+                    let due = depth.map_or(now >= next, |frames| frames < 2);
                     if due {
                         if let Some(last) = last_render {
                             let interval = now.duration_since(last).as_secs_f64() * 1000.0;
@@ -300,12 +371,22 @@ impl Engine {
                             / block.len() as f64)
                             .sqrt();
                         peak = block.iter().fold(0.0f32, |p, &v| p.max(v.abs()));
-                        if let Some(queue) = active_queue {
-                            let _ = queue.push(block);
+                        if timing.render_calls % 10 == 1 {
+                            if history.len() == 50 {
+                                history.pop_front();
+                            }
+                            history.push_back(peak);
+                        } else if let Some(last) = history.back_mut() {
+                            *last = last.max(peak);
                         }
+                        meter.force_push(Level {
+                            peak,
+                            rms: rms as f32,
+                        });
+                        distribute(&outputs, block);
                         // Retain the hardware-free test clock's phase instead of adding
                         // scheduling lateness to every block and falling behind real time.
-                        if active_queue.is_none() {
+                        if depth.is_none() {
                             next += Duration::from_millis(10);
                             if now.saturating_duration_since(next) > Duration::from_secs(1) {
                                 next = now + Duration::from_millis(10);
@@ -317,6 +398,7 @@ impl Engine {
             })?;
         let engine = Self {
             commands,
+            levels,
             stop,
             output_underruns: Arc::new(AtomicU64::new(0)),
             input_timeouts: Arc::new(AtomicU64::new(0)),
@@ -381,11 +463,75 @@ impl Engine {
     pub(crate) fn record_transport_error(&self) {
         self.input_transport_errors.fetch_add(1, Ordering::Relaxed);
     }
+    /// Private, single-reader monitor stream. Never block the audio thread on UI work.
+    pub fn take_levels(&self) -> Vec<Level> {
+        (0..self.levels.len())
+            .filter_map(|_| self.levels.pop())
+            .collect()
+    }
     pub fn output_underruns_counter(&self) -> Arc<AtomicU64> {
         self.output_underruns.clone()
     }
     pub async fn set_processing(&self, settings: ProcessingSettings) -> Result<(), String> {
         self.request(|reply| Command::Processing { settings, reply })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independently_sized_callbacks_receive_the_same_stereo_mix() {
+        let feeds = [OutputFeed::default(), OutputFeed::default()];
+        let missed = Arc::new(AtomicU64::default());
+        let mut left = feeds[0].reader(missed.clone());
+        let mut right = feeds[1].reader(missed.clone());
+        for feed in &feeds {
+            feed.active.store(true, Ordering::Release);
+        }
+        let block = std::array::from_fn(|i| i as f32 / 1000.0);
+        distribute(&feeds, block);
+        distribute(&feeds, [-0.2; BLOCK_FRAMES * 2]);
+        let mut a = [0.0; BLOCK_FRAMES * 4];
+        let mut b = a;
+        left(&mut a[..180]);
+        right(&mut b[..1200]);
+        left(&mut a[180..]);
+        right(&mut b[1200..]);
+        assert_eq!(a, b);
+        assert_eq!(a[..block.len()], block);
+        assert!(a[block.len()..].iter().all(|&v| v == -0.2));
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stalled_and_reopened_endpoint_cannot_hold_up_or_replay_the_mix() {
+        let feeds = [OutputFeed::default(), OutputFeed::default()];
+        let missed = Arc::new(AtomicU64::default());
+        let mut first = feeds[0].reader(missed.clone());
+        for feed in &feeds {
+            feed.active.store(true, Ordering::Release);
+        }
+        let mut pcm = [0.0; BLOCK_FRAMES * 2];
+        for n in 0..20 {
+            let block = [n as f32 / 20.0; BLOCK_FRAMES * 2];
+            distribute(&feeds, block);
+            first(&mut pcm);
+            assert_eq!(pcm, block);
+        }
+        assert_eq!(feeds[1].skipped.load(Ordering::Relaxed), 14);
+        feeds[1].active.store(false, Ordering::Release);
+        let mut resumed = feeds[1].reader(missed.clone());
+        distribute(&feeds, [0.5; BLOCK_FRAMES * 2]);
+        resumed(&mut pcm);
+        assert!(pcm.iter().all(|&v| v == 0.0));
+        assert_eq!(missed.load(Ordering::Relaxed), 1);
+        assert_eq!(feeds[0].underruns.load(Ordering::Relaxed), 0);
+        feeds[1].active.store(true, Ordering::Release);
+        distribute(&feeds, [0.7; BLOCK_FRAMES * 2]);
+        resumed(&mut pcm);
+        assert!(pcm.iter().all(|&v| v == 0.7));
     }
 }

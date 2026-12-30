@@ -149,3 +149,9 @@ Rust 계측은 서버 sidecar 수명 동안 누적되며 수신 처리 시간에
 PCM 도착 시간은 네트워크 수신 때 기록하고 처리 시간은 DSP 소유 스레드에서 측정합니다.
 
 방향 기능은 ITD/ILD 및 후방 필터를 사용한 근사입니다. HRTF 모델·가상 스피커 배열·공간 오디오 코덱을 구현하지 않습니다. Bluetooth A2DP 등 무선 전송 자체는 Windows가 담당합니다.
+
+## v1.1.0 출력 모니터
+
+인증된 `GET /v1/state`의 `peakHistory`는 최종 스테레오 믹스의 절댓값 피크를 100ms 단위로 최대 50개 보냅니다. 오래된 값부터 정렬하며 마지막 구간은 아직 채워지는 중일 수 있습니다. `diagnostics.outputCount`와 `readyOutputCount`는 선택한 출력 수와 WASAPI를 연 출력 수입니다. `outputReady`는 하나 이상 준비되면 true, 모두 대기 중이면 false, headless에서는 null입니다. `outputUnderruns`는 모든 출력의 누적 버퍼 부족 횟수입니다.
+
+Windows 내부 제어 파이프는 시작 시 `outputDeviceIds` 배열을 사용하며 이전 단일 `outputDeviceId`도 받습니다. `monitor`는 직전 조회 이후 최대 500개 10ms 구간의 피크와 RMS, 선택 순서대로 장치별 상태와 누적 콜백·버퍼 부족·오버플로 폐기 횟수를 반환합니다. 장치 ID와 이름은 원격 상태에 포함하지 않습니다.

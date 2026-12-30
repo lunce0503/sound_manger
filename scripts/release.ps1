@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.0.1',
+    [string]$Version = '1.1.0',
     [string]$SigningDirectory = (Join-Path $env:LOCALAPPDATA 'SoundManager\release-signing')
 )
 $ErrorActionPreference = 'Stop'

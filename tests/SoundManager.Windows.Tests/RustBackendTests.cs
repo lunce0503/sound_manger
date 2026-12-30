@@ -74,7 +74,7 @@ public sealed class RustBackendTests
     {
         string key=HubServer.CreateToken();await using var backend=new RustBackend();
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        await backend.StartAsync(Executable(),"not-a-real-device",key,null,new(),timeout.Token,port:0,host:"127.0.0.1");
+        await backend.StartAsync(Executable(),["not-a-real-device", "also-missing"],key,null,new(),timeout.Token,port:0,host:"127.0.0.1");
         Assert.False(backend.Snapshot().Diagnostics!.OutputReady);
         using var socket=new ClientWebSocket();
         socket.Options.SetRequestHeader("X-Sound-Key",key);
@@ -94,6 +94,11 @@ public sealed class RustBackendTests
         Assert.True(after.Sources[0].Diagnostics!.ReceivedPackets>260);
         Assert.True(after.Diagnostics!.RenderCalls>100);
         Assert.False(after.Diagnostics.OutputReady);
+        var monitor=await backend.ReadMonitorAsync(timeout.Token);
+        Assert.Equal(2,monitor.Devices.Length);
+        Assert.All(monitor.Devices,d=>Assert.False(d.Ready));
+        Assert.InRange(monitor.Levels.Length,1,500);
+        Assert.All(monitor.Levels,v=>Assert.Equal(0,v.Peak));
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure,"done",timeout.Token);
     }
     [Fact] public async Task WindowsUplinkReconnectsWithTheSameDeviceIdentity()
@@ -165,6 +170,10 @@ public sealed class RustBackendTests
         Assert.Equal(new AudioFormat(44100,1,"pcm16"),source.Format);
         Assert.InRange(source.Diagnostics!.LastPacketAudioMs,99.9,100.1);
         Assert.Equal(0,source.DroppedFrames);
+        await Task.Delay(180,timeout.Token);
+        var monitor=await backend.ReadMonitorAsync(timeout.Token);
+        Assert.Contains(monitor.Levels,level=>level.Peak>0 && level.Rms>0 && level.Rms<=level.Peak);
+        Assert.Empty(monitor.Devices);
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure,"done",timeout.Token);
     }
 }

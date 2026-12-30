@@ -31,7 +31,7 @@ internal sealed class RustBackend : IAsyncDisposable
     public int Port {get;private set;}
     public int? ProcessId=>process?.Id;
     public MixerState Snapshot()=>Volatile.Read(ref snapshot);
-    public async Task StartAsync(string executable,string? outputDeviceId,string key,string? settingsPath,MixSettings mix,
+    public async Task StartAsync(string executable,string[]? outputDeviceIds,string key,string? settingsPath,MixSettings mix,
         CancellationToken cancellation=default,int port=17842,bool headless=false,string host="0.0.0.0")
     {
         if(process is not null)throw new InvalidOperationException("서버가 이미 실행 중입니다.");
@@ -41,7 +41,7 @@ internal sealed class RustBackend : IAsyncDisposable
         process=Process.Start(start)??throw new IOException("Rust 서버를 시작하지 못했습니다.");
         BackendLog.Write("started",process.Id);
         reader=ReadMessagesAsync();errors=DrainErrorsAsync();watcher=WatchAsync();
-        string configuration=JsonSerializer.Serialize(new{key,port,host,outputDeviceId,settingsPath,mix,headless},Json);
+        string configuration=JsonSerializer.Serialize(new{key,port,host,outputDeviceIds=outputDeviceIds ?? [],settingsPath,mix,headless},Json);
         await process.StandardInput.WriteLineAsync(configuration.AsMemory(),cancellation).ConfigureAwait(false);
         await process.StandardInput.FlushAsync(cancellation).ConfigureAwait(false);
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(cancellation,lifetime.Token);timeout.CancelAfter(TimeSpan.FromSeconds(20));
@@ -129,6 +129,11 @@ internal sealed class RustBackend : IAsyncDisposable
             return await reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
         }
         finally{replies.TryRemove(id,out _);}
+    }
+    public async Task<MonitorFrame> ReadMonitorAsync(CancellationToken cancellation=default)
+    {
+        var message=await RequestAsync("monitor",cancellation:cancellation).ConfigureAwait(false);
+        return message.Deserialize<MonitorFrame>(Json) ?? throw new IOException("출력 상태를 읽지 못했습니다.");
     }
     public async Task<MixerState> RefreshAsync(CancellationToken cancellation=default)
     {

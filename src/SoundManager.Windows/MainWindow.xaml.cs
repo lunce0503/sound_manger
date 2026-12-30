@@ -25,7 +25,7 @@ public partial class MainWindow : Window
     private readonly StartupRegistration startupRegistration = new();
     private readonly OutputDeviceStore deviceStore = new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "SoundManager", "output-device.json"));
-    private SavedOutputDevice? savedOutput;
+    private SavedOutputDevice[] savedOutputs = [];
     private CancellationTokenSource? automaticStart;
     private Task automaticStartTask = Task.CompletedTask;
     private RustBackend? server;
@@ -35,11 +35,13 @@ public partial class MainWindow : Window
     private CancellationTokenSource? tunnelStart;
     private readonly CancellationTokenSource shutdown = new();
     private readonly WindowsConnectionStore connections = new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SoundManager","connections"));
-    private bool busy, closing, refreshingDevices;
+    private bool busy, closing, monitoring;
     private readonly WindowsUpdates updates;
     private bool updateApplying, updateTick;
     private DateTime nextApply;
-    private record DeviceItem(string Id, string Name);
+    private readonly DispatcherTimer monitorTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private readonly List<(SavedOutputDevice Device, CheckBox Choice, TextBlock Status)> outputRows = [];
+    private readonly Dictionary<string, OutputHealth> health = new(StringComparer.OrdinalIgnoreCase);
 
     public MainWindow()
     {
@@ -54,7 +56,7 @@ public partial class MainWindow : Window
         mixer.Failed+=()=>Status.Text="Rust 서버 제어에 실패했습니다. 연결 상태를 확인하세요.";
         try
         {
-            savedOutput = deviceStore.Load();
+            savedOutputs = deviceStore.Load();
             LoginStartup.IsChecked = startupRegistration.IsEnabled;
             // Opening an update moves the login entry to this version's persistent app folder.
             if (LoginStartup.IsChecked == true) startupRegistration.Enable(Environment.ProcessPath!);
@@ -81,6 +83,7 @@ public partial class MainWindow : Window
         if (Directory.Exists(installedExtension))
             try { BrowserExtensionFiles.Prepare(Path.Combine(AppContext.BaseDirectory,"browser-extension"),installedExtension); }
             catch (Exception) { Status.Text="브라우저 확장 갱신을 미뤘습니다. 브라우저 탭 연결에서 다시 준비할 수 있습니다."; }
+        monitorTimer.Tick += (_, _) => RefreshMonitor();
         timer.Tick += (_, _) => RefreshState(); timer.Start();
     }
 
@@ -88,16 +91,29 @@ public partial class MainWindow : Window
     {
         try
         {
-            string? previous = (OutputDevices.SelectedItem as DeviceItem)?.Id ?? savedOutput?.Id;
             var devices = ReadOutputDevices();
-            refreshingDevices = true;
-            try
+            var selected = savedOutputs.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (selected.Count == 0 && devices.Length > 0) selected.Add(devices[0].Id);
+            outputRows.Clear();
+            OutputDevices.Children.Clear();
+            foreach (var device in devices.Concat(savedOutputs).DistinctBy(d => d.Id, StringComparer.OrdinalIgnoreCase))
             {
-                OutputDevices.ItemsSource = devices;
-                OutputDevices.SelectedItem = devices.FirstOrDefault(d => d.Id == previous);
-                if (OutputDevices.SelectedItem is null) OutputDevices.SelectedIndex = 0;
+                var row = new DockPanel { Margin = new Thickness(0, 5, 0, 5) };
+                var label = new TextBlock { Foreground = System.Windows.Media.Brushes.LightSteelBlue,
+                    Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
+                    Text = devices.Contains(device) ? "" : "연결 대기" };
+                DockPanel.SetDock(label, Dock.Right);
+                row.Children.Add(label);
+                var choice = new CheckBox { Content = new TextBlock { Text = device.Name, Margin = new Thickness(5,0,0,0),
+                    TextWrapping = TextWrapping.Wrap, Foreground = Foreground }, IsChecked = selected.Contains(device.Id),
+                    VerticalContentAlignment = VerticalAlignment.Center };
+                choice.Click += OutputDeviceChanged;
+                outputRows.Add((device, choice, label));
+                row.Children.Add(choice);
+                OutputDevices.Children.Add(row);
             }
-            finally { refreshingDevices = false; }
+            if (outputRows.Count == 0)
+                OutputDevices.Children.Add(new TextBlock { Text = "Windows에 출력 장치를 연결한 뒤 새로고침하세요." });
         }
         catch (Exception error) { Status.Text = error.Message; }
     }
@@ -113,18 +129,18 @@ public partial class MainWindow : Window
             else
             {
                 if (this.sender is not null) throw new InvalidOperationException("먼저 음원 전송을 중지하세요.");
-                if (OutputDevices.SelectedItem is not DeviceItem selected) throw new InvalidOperationException("출력 장치를 선택하세요.");
-                SaveOutputDevice(selected);
-                await StartServerAsync(selected, shutdown.Token);
+                SaveSelection();
+                await StartServerAsync(shutdown.Token);
             }
         }
         catch (Exception error) { await StopServer(); Status.Text = error.Message; }
         finally { busy = false; }
     }
 
-    private async Task StartServerAsync(DeviceItem selected, CancellationToken cancellation)
+    private async Task StartServerAsync(CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
+        SetOutputEditing(false);
         string key = connections.ServerKey();
         var candidate = new RustBackend();
         candidate.Failed+=()=>Dispatcher.BeginInvoke(async ()=>
@@ -135,23 +151,27 @@ public partial class MainWindow : Window
         });
         try
         {
-            await candidate.StartAsync(Path.Combine(AppContext.BaseDirectory,"sound-manager-server.exe"),selected.Id,key,
+            await candidate.StartAsync(Path.Combine(AppContext.BaseDirectory,"sound-manager-server.exe"),savedOutputs.Select(d => d.Id).ToArray(),key,
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SoundManager","source-settings.json"),mixer.Settings,cancellation);
             cancellation.ThrowIfCancellationRequested();
             server = candidate; mixer.Attach(candidate);
         }
         catch { await candidate.DisposeAsync(); throw; }
-        PairingKey.Text = key; ServerButton.Content = "서버 중지"; OutputDevices.IsEnabled = false;
+        PairingKey.Text = key; ServerButton.Content = "서버 중지";
+        MonitorPanel.Visibility = Visibility.Visible;
+        MonitorState.Text = "출력 상태 확인 중";
+        MonitorReading.Text = "";
+        monitorTimer.Start();
         RefreshPairAddresses();
         ExternalButton.IsEnabled = true;
         ServerAddress.Text = "같은 네트워크에서는 QR 인증의 주소를 선택하세요.";
         Status.Text = "Rust 서버 실행 중 · Android 앱에서 QR을 스캔하세요.";
     }
 
-    private DeviceItem[] ReadOutputDevices()
+    private SavedOutputDevice[] ReadOutputDevices()
     {
         var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-        try { return devices.Select(d => new DeviceItem(d.ID, d.FriendlyName)).ToArray(); }
+        try { return devices.Select(d => new SavedOutputDevice(d.ID, d.FriendlyName)).ToArray(); }
         finally { foreach (var device in devices) device.Dispose(); }
     }
 
@@ -174,21 +194,34 @@ public partial class MainWindow : Window
     private void PairingSettingsOpened(object sender, RoutedEventArgs e)
     { if (server is not null) RefreshPairAddresses(); }
 
-    private void SaveOutputDevice(DeviceItem selected)
+    private void SetOutputEditing(bool enabled)
     {
-        var saved = new SavedOutputDevice(selected.Id, selected.Name);
-        deviceStore.Save(saved); savedOutput = saved; UpdateStartupOutput();
+        RefreshOutputs.IsEnabled = enabled;
+        foreach (var row in outputRows) row.Choice.IsEnabled = enabled;
     }
 
-    private void OutputDeviceChanged(object sender, SelectionChangedEventArgs e)
+    private void SaveSelection()
     {
-        if (refreshingDevices || OutputDevices.SelectedItem is not DeviceItem selected) return;
-        try { SaveOutputDevice(selected); }
+        var selected = outputRows.Where(r => r.Choice.IsChecked == true).Select(r => r.Device).ToArray();
+        if (selected.Length == 0) throw new InvalidOperationException("출력 장치를 한 개 이상 선택하세요.");
+        deviceStore.Save(selected);
+        savedOutputs = selected;
+        UpdateStartupOutput();
+    }
+
+    private void OutputDeviceChanged(object sender, RoutedEventArgs e)
+    {
+        if (outputRows.All(r => r.Choice.IsChecked != true))
+        {
+            Status.Text = "출력 장치를 한 개 이상 선택하세요. 이전 자동 시작 설정은 유지됩니다.";
+            return;
+        }
+        try { SaveSelection(); Status.Text = $"출력 장치 {savedOutputs.Length}개를 선택했습니다."; }
         catch (Exception) { Status.Text = "출력 장치를 저장하지 못했습니다. 시작 설정을 확인하세요."; }
     }
 
-    private void UpdateStartupOutput() => StartupOutput.Text = savedOutput is null
-        ? "자동 시작에 사용할 출력 장치를 선택하세요." : "자동 시작 출력: " + savedOutput.Name;
+    private void UpdateStartupOutput() => StartupOutput.Text = savedOutputs.Length == 0
+        ? "자동 시작에 사용할 출력 장치를 선택하세요." : "자동 시작 출력: " + string.Join(" · ", savedOutputs.Select(d => d.Name));
 
     private void LoginStartupChanged(object sender, RoutedEventArgs e)
     {
@@ -197,8 +230,7 @@ public partial class MainWindow : Window
         {
             if (enable)
             {
-                if (OutputDevices.SelectedItem is not DeviceItem selected) throw new InvalidOperationException("출력 장치를 먼저 선택하세요.");
-                SaveOutputDevice(selected);
+                if (server is null) SaveSelection();
                 startupRegistration.Enable(Environment.ProcessPath!);
                 Status.Text = "다음 Windows 로그인부터 백그라운드에서 서버를 자동 시작합니다.";
             }
@@ -226,16 +258,12 @@ public partial class MainWindow : Window
             await AutomaticServerStart.RunAsync(async token =>
             {
                 if (server is not null) return true;
-                if (busy || this.sender is not null || savedOutput is null) return false;
-                var selected = ReadOutputDevices().FirstOrDefault(d => d.Id == savedOutput.Id)
-                    ?? new DeviceItem(savedOutput.Id,savedOutput.Name);
+                if (busy || this.sender is not null || savedOutputs.Length == 0) return false;
                 busy = true;
                 try
                 {
-                    refreshingDevices = true;
-                    try { OutputDevices.ItemsSource = new[] { selected }; OutputDevices.SelectedItem = selected; }
-                    finally { refreshingDevices = false; }
-                    await StartServerAsync(selected, token);
+                    RefreshDevices(this, new RoutedEventArgs());
+                    await StartServerAsync(token);
                     Status.Text = "로그인 후 서버를 자동 시작했습니다. 백그라운드에서 실행 중입니다.";
                     return true;
                 }
@@ -257,8 +285,13 @@ public partial class MainWindow : Window
         if(!preserveExternal){tunnelStart?.Cancel();await StopExternal();}
         var current = server; server = null;
         mixer.Detach();
+        monitorTimer.Stop();
+        MonitorPanel.Visibility = OutputRecovery.Visibility = Visibility.Collapsed;
+        SignalGraph.Clear();
+        health.Clear();
         if (current is not null) await current.DisposeAsync();
-        ServerButton.Content = "서버 시작"; OutputDevices.IsEnabled = true; PairingKey.Clear();
+        ServerButton.Content = "서버 시작"; SetOutputEditing(true); PairingKey.Clear();
+        RefreshDevices(this, new RoutedEventArgs());
         PairAddress.ItemsSource = null; PairQr.Source = null; PairQr.Visibility = Visibility.Collapsed;
         ExternalButton.IsEnabled = false;
     }
@@ -433,6 +466,44 @@ public partial class MainWindow : Window
         { mixer.Settings = MixSettings.Preset(name, mixer.Settings.MasterVolume); Status.Text = $"EQ: {button.Content}"; }
     }
 
+    private async void RefreshMonitor()
+    {
+        if (monitoring || closing || !IsVisible || WindowState == WindowState.Minimized || server is not {} backend) return;
+        monitoring = true;
+        try
+        {
+            var frame = await backend.ReadMonitorAsync(shutdown.Token);
+            if (server != backend || closing) return;
+            if (frame is not { Levels: not null, Devices: not null } || frame.Devices.Length != savedOutputs.Length)
+                throw new IOException("출력 상태를 확인하지 못했습니다.");
+            if (frame.Levels.Length == 0) SignalGraph.Clear();
+            else SignalGraph.Append(frame.Levels);
+            MonitorReading.Text = SignalGraph.Reading;
+            int running = 0;
+            for (int i = 0; i < savedOutputs.Length; i++)
+            {
+                string id = savedOutputs[i].Id;
+                if (!health.TryGetValue(id, out var state)) health[id] = state = new();
+                var label = outputRows.FirstOrDefault(r => string.Equals(r.Device.Id, id, StringComparison.OrdinalIgnoreCase)).Status;
+                string status = state.Update(frame.Devices[i], Environment.TickCount64);
+                if (state.Running) running++;
+                if (label is null) continue;
+                label.Text = status;
+                label.Foreground = state.Running ? System.Windows.Media.Brushes.Aquamarine : System.Windows.Media.Brushes.Orange;
+            }
+            MonitorState.Text = $"장치 {running}/{savedOutputs.Length}개 출력 중  ·  " + (frame.Levels.Length == 0 ? "신호 대기" : SignalGraph.HasSignal ? "믹스 신호 있음" : "믹스 무음");
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or InvalidOperationException or System.Text.Json.JsonException)
+        {
+            if (server != backend || closing) return;
+            SignalGraph.Clear();
+            MonitorReading.Text = "";
+            MonitorState.Text = "출력 상태 확인 지연";
+            foreach (var row in outputRows.Where(r => r.Choice.IsChecked == true)) row.Status.Text = "확인 중";
+        }
+        finally { monitoring = false; }
+    }
+
     private async void RefreshState()
     {
         if(closing)return;
@@ -531,7 +602,7 @@ public partial class MainWindow : Window
     private async Task StopForExitAsync()
     {
         closing = true;
-        timer.Stop(); shutdown.Cancel();
+        timer.Stop(); monitorTimer.Stop(); shutdown.Cancel();
         await updates.DisposeAsync();
         await automaticStartTask;
         // Starting a server/sender/tunnel may still be awaiting I/O. Cancel and join it
